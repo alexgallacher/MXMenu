@@ -12,7 +12,7 @@ func click(_ p: CGPoint) {
 let panel = wins.first { $0.0.width > 300 && $0.0.height > 100 }?.0
 switch CommandLine.arguments[1] {
 case "list": print("  windows:", wins.map { "\(Int($0.0.minX)),\(Int($0.0.minY)) \(Int($0.0.width))x\(Int($0.0.height)) L\($0.1)" })
-case "picker": if let p = panel { click(CGPoint(x: p.maxX - 70, y: p.minY + 379)) }
+case "picker": if let p = panel { click(CGPoint(x: p.maxX - 65, y: p.minY + 393)) }
 case "outside": click(CGPoint(x: 200, y: 600))
 case "item": if let i = wins.first(where: { $0.0.height < 50 })?.0 { click(CGPoint(x: i.midX, y: i.midY)) }
 case "esc": for d in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: d)!.post(tap: .cghidEventTap); usleep(30000) }
