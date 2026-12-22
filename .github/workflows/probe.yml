@@ -1,0 +1,16 @@
+name: Probe
+on: { push: { branches: ["claude/**"] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers; csrutil status || true
+          clang perf/probe.c -o probe -framework IOKit -framework CoreFoundation
+          echo "--- plain, root"; sudo ./probe; echo "exit $?"
+          cp probe probe2; codesign -f -s - --entitlements perf/hid.entitlements probe2
+          echo "--- entitled, root"; sudo ./probe2; echo "exit $?"
+          echo "--- entitled, user"; ./probe2; echo "exit $?"
+        shell: bash {0}
