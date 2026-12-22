@@ -4,33 +4,35 @@ permissions: { contents: read }
 jobs:
   compare:
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix: { which: [old, new] }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - name: build
         run: |
-          [ ${{ matrix.which }} = old ] && git checkout -q origin/main
-          sed -i '' 's/= MouseController()/= MouseController(demoConnected: true)/' Sources/MXMenu/MXMenuApp.swift
-          grep -q demoConnected Sources/MXMenu/MXMenuApp.swift
-          ./build-app.sh
+          git worktree add -q ../old origin/main; cp -R . ../new
+          for d in old new; do (cd ../$d; sed -i '' 's/= MouseController()/= MouseController(demoConnected: true)/' Sources/MXMenu/MXMenuApp.swift; ./build-app.sh > log 2>&1 || cat log) & done
+          swiftc .github/ui.swift -o ui & wait
       - name: measure
         shell: bash {0}
         run: |
-          open build/MXMenu.app; sleep 12; P=$(pgrep -x MXMenu)
-          m() { echo "== $1: $(ps -o time=,rss= -p $P) $(footprint $P | grep -m1 -i 'footprint:')"; }
-          m launched; sleep 15; m idle15s
-          click() { osascript -e 'tell application "System Events" to tell (first process whose name is "MXMenu") to click menu bar item 1 of menu bar 1' 2>&1 || osascript -e 'tell application "System Events" to tell (first process whose name is "MXMenu") to click menu bar item 1 of menu bar 2' 2>&1; }
-          win() { swift - <<'S'
-          import CoreGraphics
-          for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String:Any]] where w["kCGWindowOwnerName"] as? String == "MXMenu" { print("window", w["kCGWindowBounds"]!, w["kCGWindowLayer"]!) }
-          S
-          }
-          mkdir -p shots; click; sleep 2; screencapture -x shots/open.png; m open; win; sleep 10; m open10s
-          click; sleep 4; screencapture -x shots/closed.png; m closed; win
-          for i in 1 2 3 4 5; do click; sleep 0.7; click; sleep 0.7; done >/dev/null; sleep 4; m cycled; sleep 15; m idle-after; win
-          ls ~/Library/Logs/DiagnosticReports | grep -i mxmenu
+          mkdir -p shots
+          click() { osascript -e "tell application \"System Events\" to tell (first process whose name is \"MXMenu\") to click menu bar item 1 of menu bar $1" >/dev/null 2>&1; }
+          for v in old new; do
+            echo "##### $v"; open -n ../$v/build/MXMenu.app; sleep 8; P=$(pgrep -x MXMenu); [ $v = old ] && B=1 || B=1
+            m() { echo "== $1: cpu/rssKB $(ps -o time=,rss= -p $P) $(footprint $P | grep -m1 -i 'footprint:' | sed 's/.*Foot/Foot/')"; }
+            click $B || { B=2; click 2; }; echo "menubar $B"; sleep 1; ./ui list; click $B; sleep 1
+            kill $P; sleep 1; open -n ../$v/build/MXMenu.app; sleep 8; P=$(pgrep -x MXMenu)
+            m launched; sleep 8; m idle; click $B; sleep 2; m open; screencapture -x shots/$v-open.png; ./ui list
+            click $B; sleep 3; m closed; echo "after second click:"; ./ui list
+            for i in 1 2 3 4 5; do click $B; sleep 0.7; click $B; sleep 0.7; done; sleep 3; m cycled; sleep 8; m idle-after
+            if [ $v = new ]; then
+              click $B; sleep 1; ./ui picker; sleep 1; screencapture -x shots/new-menu.png; echo "popup open:"; ./ui list; ./ui esc; sleep 1; echo "popup dismissed:"; ./ui list
+              ./ui outside; sleep 1; echo "outside click:"; ./ui list
+              click $B; sleep 1; echo "reopened:"; ./ui list; ./ui esc; sleep 1; echo "escape:"; ./ui list
+              ./ui item; sleep 1; echo "real click:"; ./ui list;  ./ui item; sleep 1; echo "real click again:"; ./ui list
+            fi
+            kill $P; sleep 1
+          done
+          echo "crashes: $(ls ~/Library/Logs/DiagnosticReports | grep -ci mxmenu)"
       - uses: actions/upload-artifact@v4
-        with: { name: "shots-${{ matrix.which }}", path: shots }
+        with: { name: shots, path: shots }

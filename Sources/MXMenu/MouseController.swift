@@ -22,6 +22,7 @@ final class MouseController: ObservableObject {
     var gestureEnabled = false {
         didSet {
             guard gestureEnabled != oldValue else { return }
+            gestureDown = false
             updateListening()
             Task { await applyGestureDiversion() }
         }
