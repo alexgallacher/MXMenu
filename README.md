@@ -80,6 +80,12 @@ The app finds Logitech HID++ interfaces with IOKit (vendor usage page `0xFF43` o
 
 Middle, back and forward are remapped with a `CGEventTap`, so those remaps apply to every mouse connected to the Mac.
 
+## Staying light
+
+- Over Bluetooth, the mouse's HID++ channel and its pointer are one HID device, and macOS wakes any app that has it open for every movement. MXMenu therefore opens it only for the moment it takes to read or change a setting. The exception is a remapped **Gesture** button: its presses arrive on that channel, so it has to stay open. MXMenu then drops movement reports as early as it can, but setting Gesture to Default is lightest. Logi Bolt / Unifying receivers have a separate channel and don't have this cost.
+- The menu bar item is plain AppKit. The SwiftUI panel is created when you open it and released when it closes.
+- The battery is read when the panel opens, when a receiver reports a change, and otherwise every 15 minutes.
+
 ## Known limits
 
 - The MX Master 4's haptic Actions Ring button may use a different control ID from the gesture button. The app logs every control the mouse exposes: open Console.app and filter on `MXMenu` to see them.

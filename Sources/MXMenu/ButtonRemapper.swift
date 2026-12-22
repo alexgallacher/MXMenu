@@ -129,7 +129,9 @@ final class ButtonRemapper: ObservableObject {
     var onGestureMappingChanged: ((Bool) -> Void)?
 
     private var tap: CFMachPort?
-    private var trustTimer: Timer?
+    private var tapSource: CFRunLoopSource?
+    private var trustObserver: NSObjectProtocol?
+    private var trustPoll: Task<Void, Never>?
 
     init() {
         for button in MouseButton.allCases {
@@ -160,28 +162,66 @@ final class ButtonRemapper: ObservableObject {
         action(for: .gesture).perform()
     }
 
+    /// Whether anything needs the event tap. The gesture button arrives over HID++ instead.
+    private var needsTap: Bool {
+        actions.contains { $0.key.cgButtonNumber != nil && $0.value != .unchanged }
+    }
+
     private func startIfNeeded(prompt: Bool) {
-        guard actions.values.contains(where: { $0 != .unchanged }) else { return }
+        if !needsTap { removeTap() }
+        guard actions.values.contains(where: { $0 != .unchanged }) else {
+            stopWaitingForTrust()
+            return
+        }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         accessibilityGranted = AXIsProcessTrustedWithOptions(options)
         guard accessibilityGranted else {
-            waitForTrust()
+            waitForTrust(polling: prompt)
             return
         }
-        installTap()
+        stopWaitingForTrust()
+        if needsTap { installTap() }
     }
 
-    private func waitForTrust() {
-        guard trustTimer == nil else { return }
-        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
-            Task { @MainActor in
-                guard let self, AXIsProcessTrusted() else { return }
-                timer.invalidate()
-                self.trustTimer = nil
-                self.accessibilityGranted = true
-                self.installTap()
+    /// Picks up a permission change made while we weren't looking.
+    func panelWillOpen() {
+        if !accessibilityGranted { startIfNeeded(prompt: false) }
+    }
+
+    /// macOS posts a notification when the Accessibility list changes. It's undocumented, so poll
+    /// as well, but only for two minutes after asking; `panelWillOpen` covers anything later.
+    private func waitForTrust(polling: Bool) {
+        if trustObserver == nil {
+            trustObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    // The new value lands just after the notification.
+                    try? await Task.sleep(for: .seconds(1))
+                    self?.checkTrust()
+                }
             }
         }
+        guard polling else { return }
+        trustPoll?.cancel()
+        trustPoll = Task { [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                self?.checkTrust()
+            }
+        }
+    }
+
+    private func checkTrust() {
+        if !accessibilityGranted && AXIsProcessTrusted() { startIfNeeded(prompt: false) }
+    }
+
+    private func stopWaitingForTrust() {
+        trustPoll?.cancel()
+        trustPoll = nil
+        if let trustObserver { DistributedNotificationCenter.default().removeObserver(trustObserver) }
+        trustObserver = nil
     }
 
     private func installTap() {
@@ -203,8 +243,18 @@ final class ButtonRemapper: ObservableObject {
         }
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        tapSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func removeTap() {
+        guard let tap else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes) }
+        CFMachPortInvalidate(tap)
+        self.tap = nil
+        tapSource = nil
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {

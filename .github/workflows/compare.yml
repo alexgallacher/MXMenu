@@ -1,0 +1,36 @@
+name: Compare
+on: { push: { branches: ["claude/**"] } }
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix: { which: [old, new] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: build
+        run: |
+          [ ${{ matrix.which }} = old ] && git checkout -q origin/main
+          sed -i '' 's/= MouseController()/= MouseController(demoConnected: true)/' Sources/MXMenu/MXMenuApp.swift
+          grep -q demoConnected Sources/MXMenu/MXMenuApp.swift
+          ./build-app.sh
+      - name: measure
+        shell: bash {0}
+        run: |
+          open build/MXMenu.app; sleep 12; P=$(pgrep -x MXMenu)
+          m() { echo "== $1: $(ps -o time=,rss= -p $P) $(footprint $P | grep -m1 -i 'footprint:')"; }
+          m launched; sleep 15; m idle15s
+          click() { osascript -e 'tell application "System Events" to tell (first process whose name is "MXMenu") to click menu bar item 1 of menu bar 1' 2>&1 || osascript -e 'tell application "System Events" to tell (first process whose name is "MXMenu") to click menu bar item 1 of menu bar 2' 2>&1; }
+          win() { swift - <<'S'
+          import CoreGraphics
+          for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String:Any]] where w["kCGWindowOwnerName"] as? String == "MXMenu" { print("window", w["kCGWindowBounds"]!, w["kCGWindowLayer"]!) }
+          S
+          }
+          mkdir -p shots; click; sleep 2; screencapture -x shots/open.png; m open; win; sleep 10; m open10s
+          click; sleep 4; screencapture -x shots/closed.png; m closed; win
+          for i in 1 2 3 4 5; do click; sleep 0.7; click; sleep 0.7; done >/dev/null; sleep 4; m cycled; sleep 15; m idle-after; win
+          ls ~/Library/Logs/DiagnosticReports | grep -i mxmenu
+      - uses: actions/upload-artifact@v4
+        with: { name: "shots-${{ matrix.which }}", path: shots }

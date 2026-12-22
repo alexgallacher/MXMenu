@@ -9,19 +9,6 @@ final class PanelState: ObservableObject {
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
 }
 
-/// The menu bar item: a template mouse symbol with the battery percentage beside it.
-struct MenuBarLabel: View {
-    @ObservedObject var mouse: MouseController
-
-    var body: some View {
-        if let battery = mouse.battery, mouse.state == .connected {
-            Text("\(Image(systemName: "computermouse")) \(battery.percent)%")
-        } else {
-            Image(systemName: "computermouse")
-        }
-    }
-}
-
 struct MenuView: View {
     @EnvironmentObject private var mouse: MouseController
     @StateObject private var ui = PanelState()

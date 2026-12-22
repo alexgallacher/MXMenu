@@ -37,7 +37,7 @@ final class Updater: ObservableObject {
             try? await Task.sleep(for: .seconds(10))
             while !Task.isCancelled {
                 await self?.check(userInitiated: false)
-                try? await Task.sleep(for: .seconds(6 * 3600))
+                try? await Task.sleep(for: .seconds(6 * 3600), tolerance: .seconds(1800))
             }
         }
     }
@@ -66,7 +66,9 @@ final class Updater: ObservableObject {
             let work = fm.temporaryDirectory.appendingPathComponent("MXMenuUpdate-\(UUID().uuidString)")
             try fm.createDirectory(at: work, withIntermediateDirectories: true)
 
-            let (download, response) = try await URLSession.shared.download(for: request(latest.url, accept: "application/octet-stream"))
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            let (download, response) = try await session.download(for: request(latest.url, accept: "application/octet-stream"))
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError("Download failed") }
             let zip = work.appendingPathComponent(Self.assetName)
             try fm.moveItem(at: download, to: zip)
@@ -103,7 +105,10 @@ final class Updater: ObservableObject {
 
     private func fetchLatest() async throws -> (version: String, url: URL)? {
         let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest")!
-        let (data, response) = try await URLSession.shared.data(for: request(url, accept: "application/vnd.github+json"))
+        // A throwaway session, so its caches and connections don't stay in memory between checks.
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request(url, accept: "application/vnd.github+json"))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 { return nil }  // no releases yet
         guard status == 200 else { throw UpdateError("GitHub returned HTTP \(status)") }

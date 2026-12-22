@@ -1,42 +1,34 @@
-import SwiftUI
+import AppKit
 
+// The app runs on plain AppKit; SwiftUI is only used for the panel, while it's open.
+// A SwiftUI `MenuBarExtra` would keep its whole view tree alive all day.
 @main
-struct MXMenuApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var mouse: MouseController
-    @StateObject private var buttons: ButtonRemapper
-    @StateObject private var updater: Updater
+@MainActor
+enum MXMenuApp {
+    private static let delegate = AppDelegate()
 
-    init() {
+    static func main() {
         Snapshot.runIfRequested()
-        let mouse = MouseController()
-        let buttons = ButtonRemapper()
-        mouse.gestureEnabled = buttons.gestureEnabled
-        mouse.onGesturePress = { [weak buttons] in buttons?.performGesture() }
-        buttons.onGestureMappingChanged = { [weak mouse] enabled in mouse?.gestureEnabled = enabled }
-        _mouse = StateObject(wrappedValue: mouse)
-        _buttons = StateObject(wrappedValue: buttons)
-        let updater = Updater()
-        updater.start()
-        _updater = StateObject(wrappedValue: updater)
-    }
-
-    var body: some Scene {
-        MenuBarExtra {
-            MenuView()
-                .environmentObject(mouse)
-                .environmentObject(buttons)
-                .environmentObject(updater)
-        } label: {
-            MenuBarLabel(mouse: mouse)
-        }
-        .menuBarExtraStyle(.window)
+        let app = NSApplication.shared
+        app.delegate = delegate
+        // No Dock icon, even when run straight from Xcode / `swift run`.
+        app.setActivationPolicy(.accessory)
+        app.run()
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: StatusItemController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // No Dock icon, even when run straight from Xcode / `swift run`.
-        NSApp.setActivationPolicy(.accessory)
+        let mouse = MouseController()
+        let buttons = ButtonRemapper()
+        let updater = Updater()
+        mouse.gestureEnabled = buttons.gestureEnabled
+        mouse.onGesturePress = { [weak buttons] in buttons?.performGesture() }
+        buttons.onGestureMappingChanged = { [weak mouse] enabled in mouse?.gestureEnabled = enabled }
+        updater.start()
+        statusItem = StatusItemController(mouse: mouse, buttons: buttons, updater: updater)
     }
 }

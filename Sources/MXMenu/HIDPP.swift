@@ -34,28 +34,52 @@ enum HIDPPFeature: UInt16 {
 }
 
 /// One HID++ capable HID interface: a Bluetooth mouse, or a Logi Bolt / Unifying receiver.
+///
+/// Over Bluetooth, HID++ shares one HID device with the pointer, and macOS hands every input
+/// report to whoever has that device open: over a hundred wakeups a second while the mouse
+/// moves. So the device is only open while a request is in flight (plus a short linger), or
+/// while `keepOpen` is set because we need to hear notifications.
 @MainActor
 final class HIDPPTransport {
-    static let shortReportID: UInt8 = 0x10
-    static let longReportID: UInt8 = 0x11
-    static let longReportLength = 20
+    nonisolated static let shortReportID: UInt8 = 0x10
+    nonisolated static let longReportID: UInt8 = 0x11
+    private static let longReportLength = 20
+    private static let bufferSize = 64
     /// Non-zero so our responses can be told apart from device notifications (which use 0).
     private static let softwareID: UInt8 = 0x0A
 
+    /// The manager's reference, used for identity and removal. Reports go through `session`.
     let hid: IOHIDDevice
     let isReceiver: Bool
     let transportName: String
     var onNotification: (([UInt8]) -> Void)?
 
-    private let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
-    private var pending: [UUID: Pending] = [:]
+    /// Keeps the device open between requests so notifications arrive.
+    var keepOpen = false {
+        didSet {
+            guard keepOpen != oldValue else { return }
+            if keepOpen { _ = openSession() } else { closeWhenIdle() }
+        }
+    }
+
+    private let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+    /// Our own handle on the device, so closing it doesn't disturb the manager's removal callback.
+    private var session: IOHIDDevice?
+    private var detached = false
+    private var activeRequests = 0
+    private var idleClose: Task<Void, Never>?
+    /// Requests are serialized, so at most one is waiting for an answer.
+    private var pending: Pending?
+    private var lastRequestID = 0
     private var queue: Task<Void, Never>?
 
     private struct Pending {
+        let id: Int
         let deviceIndex: UInt8
         let featureIndex: UInt8
         let functionByte: UInt8
         let continuation: CheckedContinuation<[UInt8], Error>
+        let timeout: Task<Void, Never>
     }
 
     init(hid: IOHIDDevice) {
@@ -71,30 +95,72 @@ final class HIDPPTransport {
         inputBuffer.deallocate()
     }
 
-    func open() -> Bool {
-        guard IOHIDDeviceOpen(hid, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { return false }
+    // MARK: Session
+
+    private func openSession() -> IOHIDDevice? {
+        if let session { return session }
+        guard !detached,
+              let device = IOHIDDeviceCreate(kCFAllocatorDefault, IOHIDDeviceGetService(hid)),
+              IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess
+        else {
+            log.error("Couldn't open Logitech HID interface")
+            return nil
+        }
         let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(hid, inputBuffer, 64, { context, _, _, _, reportID, report, length in
-            guard let context else { return }
-            let transport = Unmanaged<HIDPPTransport>.fromOpaque(context).takeUnretainedValue()
+        IOHIDDeviceRegisterInputReportCallback(device, inputBuffer, Self.bufferSize, { context, _, _, _, reportID, report, length in
+            // Runs for every report, pointer movement included: bail out before doing any work.
+            guard reportID == UInt32(HIDPPTransport.longReportID) || reportID == UInt32(HIDPPTransport.shortReportID),
+                  let context, length > 0 else { return }
             var bytes = Array(UnsafeBufferPointer(start: report, count: length))
             let id = UInt8(truncatingIfNeeded: reportID)
-            if bytes.first != id { bytes.insert(id, at: 0) }
+            if bytes[0] != id { bytes.insert(id, at: 0) }
+            let transport = Unmanaged<HIDPPTransport>.fromOpaque(context).takeUnretainedValue()
             MainActor.assumeIsolated { transport.handleInput(bytes) }
         }, context)
-        IOHIDDeviceScheduleWithRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-        return true
+        IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        session = device
+        return device
     }
 
-    func close() {
-        IOHIDDeviceUnscheduleFromRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-        IOHIDDeviceClose(hid, IOOptionBits(kIOHIDOptionsTypeNone))
-        for id in pending.keys { fail(id, with: .timeout) }
+    private func closeSession() {
+        idleClose?.cancel()
+        idleClose = nil
+        guard let device = session else { return }
+        session = nil
+        IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
     }
+
+    /// Lingers briefly so a burst of requests doesn't reopen the device each time.
+    private func closeWhenIdle() {
+        idleClose?.cancel()
+        idleClose = nil
+        guard !keepOpen, activeRequests == 0, session != nil else { return }
+        idleClose = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.closeSession()
+        }
+    }
+
+    /// The device is gone. Must be called before the transport is released.
+    func detach() {
+        detached = true
+        closeSession()
+        if let pending { finish(pending.id, with: .failure(HIDPPError.timeout)) }
+    }
+
+    // MARK: Requests
 
     /// Sends a long HID++ request and returns the response parameters (bytes 4…19).
     /// Requests are serialized so responses can't be confused with each other.
     func request(device: UInt8, feature: UInt8, function: UInt8, params: [UInt8] = []) async throws -> [UInt8] {
+        activeRequests += 1
+        idleClose?.cancel()
+        defer {
+            activeRequests -= 1
+            closeWhenIdle()
+        }
         let previous = queue
         let task = Task { () throws -> [UInt8] in
             await previous?.value
@@ -105,42 +171,44 @@ final class HIDPPTransport {
     }
 
     private func send(device: UInt8, feature: UInt8, function: UInt8, params: [UInt8]) async throws -> [UInt8] {
+        guard let session = openSession() else { throw HIDPPError.sendFailed(kIOReturnNotOpen) }
         let functionByte = (function << 4) | Self.softwareID
         var report = [Self.longReportID, device, feature, functionByte] + params
         report += Array(repeating: 0, count: max(0, Self.longReportLength - report.count))
-        let id = UUID()
+        lastRequestID += 1
+        let id = lastRequestID
         return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = Pending(deviceIndex: device, featureIndex: feature, functionByte: functionByte, continuation: continuation)
-            let result = report.withUnsafeBufferPointer {
-                IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, CFIndex(Self.longReportID), $0.baseAddress!, $0.count)
-            }
-            guard result == kIOReturnSuccess else {
-                fail(id, with: .sendFailed(result))
-                return
-            }
-            Task { [weak self] in
+            let timeout = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(2))
-                self?.fail(id, with: .timeout)
+                guard !Task.isCancelled else { return }
+                self?.finish(id, with: .failure(HIDPPError.timeout))
             }
+            pending = Pending(id: id, deviceIndex: device, featureIndex: feature, functionByte: functionByte,
+                              continuation: continuation, timeout: timeout)
+            let result = report.withUnsafeBufferPointer {
+                IOHIDDeviceSetReport(session, kIOHIDReportTypeOutput, CFIndex(Self.longReportID), $0.baseAddress!, $0.count)
+            }
+            if result != kIOReturnSuccess { finish(id, with: .failure(HIDPPError.sendFailed(result))) }
         }
     }
 
-    private func fail(_ id: UUID, with error: HIDPPError) {
-        pending.removeValue(forKey: id)?.continuation.resume(throwing: error)
+    private func finish(_ id: Int, with result: Result<[UInt8], Error>) {
+        guard let p = pending, p.id == id else { return }
+        pending = nil
+        p.timeout.cancel()
+        p.continuation.resume(with: result)
     }
 
     private func handleInput(_ r: [UInt8]) {
-        guard r.count >= 7, r[0] == Self.shortReportID || r[0] == Self.longReportID else { return }
-        for (id, p) in pending where r[1] == p.deviceIndex {
+        guard r.count >= 7 else { return }
+        if let p = pending, r[1] == p.deviceIndex {
             if r[2] == p.featureIndex && r[3] == p.functionByte {
-                pending[id] = nil
-                p.continuation.resume(returning: Array(r[4...]))
+                finish(p.id, with: .success(Array(r[4...])))
                 return
             }
             // 0xFF = HID++ 2.0 error, 0x8F = HID++ 1.0 error (receiver, e.g. empty pairing slot).
             if (r[2] == 0xFF || r[2] == 0x8F) && r[3] == p.featureIndex && r[4] == p.functionByte {
-                pending[id] = nil
-                p.continuation.resume(throwing: HIDPPError.deviceError(r[5]))
+                finish(p.id, with: .failure(HIDPPError.deviceError(r[5])))
                 return
             }
         }
@@ -153,6 +221,7 @@ final class HIDPPTransport {
 final class HIDPPDevice {
     let transport: HIDPPTransport
     let index: UInt8
+    /// 0 means the mouse told us it doesn't have the feature.
     private var featureIndexes: [HIDPPFeature: UInt8] = [:]
 
     init(transport: HIDPPTransport, index: UInt8) {
@@ -162,15 +231,18 @@ final class HIDPPDevice {
 
     func featureIndex(_ feature: HIDPPFeature) async throws -> UInt8 {
         if feature == .root { return 0 }
-        if let cached = featureIndexes[feature] { return cached }
         let id = feature.rawValue
+        if let cached = featureIndexes[feature] {
+            guard cached != 0 else { throw HIDPPError.featureNotSupported(id) }
+            return cached
+        }
         let r = try await transport.request(device: index, feature: 0, function: 0, params: [UInt8(id >> 8), UInt8(id & 0xFF)])
-        guard r[0] != 0 else { throw HIDPPError.featureNotSupported(id) }
         featureIndexes[feature] = r[0]
+        guard r[0] != 0 else { throw HIDPPError.featureNotSupported(id) }
         return r[0]
     }
 
-    func cachedIndex(of feature: HIDPPFeature) -> UInt8? { featureIndexes[feature] }
+    func cachedIndex(of feature: HIDPPFeature) -> UInt8? { featureIndexes[feature].flatMap { $0 == 0 ? nil : $0 } }
 
     func supports(_ feature: HIDPPFeature) async -> Bool {
         (try? await featureIndex(feature)) != nil

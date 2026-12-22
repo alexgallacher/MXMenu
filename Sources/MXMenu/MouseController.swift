@@ -20,7 +20,11 @@ final class MouseController: ObservableObject {
 
     var onGesturePress: (() -> Void)?
     var gestureEnabled = false {
-        didSet { Task { await applyGestureDiversion() } }
+        didSet {
+            guard gestureEnabled != oldValue else { return }
+            updateListening()
+            Task { await applyGestureDiversion() }
+        }
     }
 
     private let manager: IOHIDManager
@@ -28,6 +32,8 @@ final class MouseController: ObservableObject {
     private var mouse: HIDPPDevice?
     private var gestureDown = false
     private var pollTimer: Timer?
+    private var batteryReadAt = Date.distantPast
+    private var loggedControls = false
 
     private enum Keys {
         static let dpi = "mouse.dpi"
@@ -56,11 +62,16 @@ final class MouseController: ObservableObject {
             MainActor.assumeIsolated { controller.detach(device) }
         }, context)
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        // The manager is deliberately never opened: that would open every matched device and
+        // deliver all pointer movement to us. Matching and removal work without it.
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+        // The panel refreshes the battery when it opens, so this only keeps the menu bar honest.
+        let timer = Timer(timeInterval: 900, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refreshBattery() }
         }
+        timer.tolerance = 180
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
         Task {
             try? await Task.sleep(for: .seconds(6))
             if mouse == nil { state = .notFound }
@@ -88,22 +99,28 @@ final class MouseController: ObservableObject {
     private func attach(_ hid: IOHIDDevice) {
         guard !transports.contains(where: { $0.hid === hid }) else { return }
         let transport = HIDPPTransport(hid: hid)
-        guard transport.open() else {
-            log.error("Couldn't open Logitech HID interface")
-            return
-        }
         transports.append(transport)
         transport.onNotification = { [weak self, weak transport] report in
             guard let self, let transport else { return }
             self.handleNotification(report, from: transport)
         }
+        updateListening()
         Task { await discover(on: transport) }
+    }
+
+    /// Receivers have a HID++ interface of their own that stays quiet while the mouse moves, and
+    /// they announce when the mouse wakes, so always listen. Over Bluetooth, listening means being
+    /// woken by all pointer movement, so only do it when the gesture button needs it.
+    private func updateListening() {
+        for transport in transports {
+            transport.keepOpen = transport.isReceiver || (gestureEnabled && mouse?.transport === transport)
+        }
     }
 
     private func detach(_ hid: IOHIDDevice) {
         guard let i = transports.firstIndex(where: { $0.hid === hid }) else { return }
         let transport = transports.remove(at: i)
-        transport.close()
+        transport.detach()
         if mouse?.transport === transport { forgetMouse() }
     }
 
@@ -112,6 +129,7 @@ final class MouseController: ObservableObject {
         for index in indexes {
             let device = HIDPPDevice(transport: transport, index: index)
             guard let name = try? await device.name() else { continue }
+            guard transports.contains(where: { $0 === transport }) else { return }
             log.info("Found \(name) on \(transport.transportName), index \(index)")
             let isMXMaster = name.localizedCaseInsensitiveContains("MX Master")
             let isFallback = mouse == nil ? await device.supports(.adjustableDPI) : false
@@ -124,11 +142,15 @@ final class MouseController: ObservableObject {
 
     private func use(_ device: HIDPPDevice, name: String) async {
         mouse = device
+        updateListening()
         self.name = name
         connection = device.transport.transportName
         state = .connected
         await refresh()
-        await device.logControls()
+        if !loggedControls {
+            loggedControls = true
+            await device.logControls()
+        }
     }
 
     private func forgetMouse() {
@@ -155,7 +177,14 @@ final class MouseController: ObservableObject {
 
     func refreshBattery() async {
         guard let mouse else { return }
-        if let battery = try? await mouse.battery() { self.battery = battery }
+        guard let latest = try? await mouse.battery(), mouse === self.mouse else { return }
+        batteryReadAt = Date()
+        if battery != latest { battery = latest }
+    }
+
+    func panelWillOpen() {
+        guard Date().timeIntervalSince(batteryReadAt) > 60 else { return }
+        Task { await refreshBattery() }
     }
 
     /// The mouse forgets these when it powers off, so put back what the user chose.

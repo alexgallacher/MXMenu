@@ -183,7 +183,10 @@ struct LineSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { drag in value = snapped(drag.location.x, width: width) }
+                    .onChanged { drag in
+                        let new = snapped(drag.location.x, width: width)
+                        if new != value { value = new }
+                    }
                     .onEnded { _ in onCommit(value) })
         }
         .frame(height: 18)
